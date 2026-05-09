@@ -1,0 +1,248 @@
+name: Build Dev Wheels
+
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Release? 1 = yes, 0 = no'
+        default: '0'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build_wheels:
+    name: P${{ matrix.pyver }} CUDA ${{ matrix.cuda }} T${{ matrix.torch }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pyver: ['3.11', '3.12']
+        cuda: ['12.8.1']
+        torch: ['2.7.0', '2.8.0', '2.9.0', '2.10.0', '2.11.0']
+        cudaarch: ['8.0 8.6 8.9 9.0 10.0 12.0+PTX']
+        exclude:
+          - pyver: '3.11'
+            torch: '2.11.0'
+
+    steps:
+      - name: Free Disk Space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: true
+
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+
+      - name: Get version string
+        id: package_version
+        run: |
+          VERSION=$(python3 -c "
+          import re, sys
+          text = open('exllamav3/version.py').read()
+          m = re.search(r'__version__ = \"([\d.]+(?:dev\d+)?)\"', text)
+          if m: print(m.group(1))
+          else: sys.exit(1)
+          " 2>/dev/null) || { echo "PACKAGE_VERSION=None" >> "$GITHUB_OUTPUT"; exit 0; }
+          echo "::notice file=build_dev.yml,title=Package Version::Detected package version is: $VERSION"
+          echo "PACKAGE_VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install the latest version of uv and set the python version
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.pyver }}
+
+      - name: Install Linux CUDA ${{ matrix.cuda }}
+        uses: Jimver/cuda-toolkit@v0.2.24
+        id: cuda-toolkit
+        with:
+          cuda: "${{ matrix.cuda }}"
+          linux-local-args: '["--toolkit"]'
+          method: "network"
+
+      - name: Install CUDA build dependencies
+        id: cuda_deps
+        run: |
+          CUDA_VERSION_PYTORCH=$(echo "${{ matrix.cuda }}" | sed 's/\.[0-9]*$//' | tr -d '.')
+          echo "CUDA_VERSION_PYTORCH=$CUDA_VERSION_PYTORCH" >> "$GITHUB_OUTPUT"
+          PYTORCH_INDEX_URL="https://download.pytorch.org/whl/cu${CUDA_VERSION_PYTORCH}"
+          uv pip install torch==${{ matrix.torch }} --index-url "$PYTORCH_INDEX_URL"
+          uv pip install --upgrade build setuptools==69.5.1 wheel packaging ninja safetensors tokenizers numpy
+
+      - name: Compute Torch and xFormers requirement pins
+        id: dep_pins
+        run: |
+          TORCH_VERSION="${{ matrix.torch }}"
+          case "$TORCH_VERSION" in
+            2.7.*) XFORMERS_SPEC="==0.0.30" ;;
+            2.8.*) XFORMERS_SPEC="==0.0.32" ;;
+            2.9.*) XFORMERS_SPEC="==0.0.33" ;;
+            2.10.*) XFORMERS_SPEC=">=0.0.34,<0.0.36" ;;
+            2.11.*) XFORMERS_SPEC=">=0.0.34,<0.0.36" ;;
+            *) echo "No xFormers pin known for torch $TORCH_VERSION"; exit 1 ;;
+          esac
+          TORCH_SPEC="==$TORCH_VERSION"
+          echo "Torch requirement: torch${TORCH_SPEC}"
+          echo "xFormers requirement: xformers${XFORMERS_SPEC}"
+          echo "TORCH_SPEC=$TORCH_SPEC" >> "$GITHUB_OUTPUT"
+          echo "XFORMERS_SPEC=$XFORMERS_SPEC" >> "$GITHUB_OUTPUT"
+          echo "TORCH_SPEC=$TORCH_SPEC" >> "$GITHUB_ENV"
+          echo "XFORMERS_SPEC=$XFORMERS_SPEC" >> "$GITHUB_ENV"
+
+      - name: Patch setup.py dependency metadata for this wheel
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import os, re, sys
+
+          setup_py = Path("setup.py")
+          text = setup_py.read_text(encoding="utf-8")
+
+          torch_spec = os.environ["TORCH_SPEC"]
+          xformers_spec = os.environ["XFORMERS_SPEC"]
+
+          text, torch_count = re.subn(
+              r'(["\'])torch>=2\.6\.0\1',
+              f'"torch{torch_spec}"',
+              text, count=1,
+          )
+          if torch_count != 1:
+              sys.exit("Expected to replace exactly one torch>=2.6.0 requirement in setup.py")
+
+          text, xformers_count = re.subn(
+              r'(["\'])xformers\1',
+              f'"xformers{xformers_spec}"',
+              text, count=1,
+          )
+          if xformers_count != 1:
+              sys.exit("Expected to replace exactly one bare xformers requirement in setup.py")
+
+          setup_py.write_text(text, encoding="utf-8")
+          print(f"Pinned setup.py requirements: torch{torch_spec}, xformers{xformers_spec}")
+          EOF
+
+      - name: Build wheel for CUDA
+        run: |
+          BUILDTAG="+cu${{ steps.cuda_deps.outputs.CUDA_VERSION_PYTORCH }}-torch${{ matrix.torch }}"
+          BUILD_TARGET=cuda \
+          TORCH_CUDA_ARCH_LIST="${{ matrix.cudaarch }}" \
+            python -m build -n --wheel \
+              -C--build-option=egg_info \
+              "-C--build-option=--tag-build=$BUILDTAG"
+
+      - name: Verify wheel dependency metadata
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import os, sys
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+
+          wheel = next(Path("dist").glob("*.whl"))
+          expected = {
+              "torch": Requirement(f"torch{os.environ['TORCH_SPEC']}"),
+              "xformers": Requirement(f"xformers{os.environ['XFORMERS_SPEC']}"),
+          }
+
+          with ZipFile(wheel) as zf:
+              metadata_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
+              metadata = zf.read(metadata_name).decode("utf-8", errors="replace")
+
+          actual = {}
+          print(f"Wheel: {wheel}")
+          print("--- METADATA Requires-Dist lines ---")
+          for line in metadata.splitlines():
+              if not line.startswith("Requires-Dist:"):
+                  continue
+              print(line)
+              req = Requirement(line.removeprefix("Requires-Dist:").strip())
+              actual[canonicalize_name(req.name)] = req
+
+          for name, expected_req in expected.items():
+              key = canonicalize_name(name)
+              if key not in actual:
+                  sys.exit(f"Missing dependency metadata for {name}")
+              actual_req = actual[key]
+              if str(actual_req.specifier) != str(expected_req.specifier):
+                  sys.exit(
+                      f"Dependency mismatch for {name}: expected {expected_req.specifier}, "
+                      f"got {actual_req.specifier}"
+                  )
+
+          print("Dependency metadata verified.")
+          EOF
+
+      - name: Upload wheels as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-py${{ matrix.pyver }}-cu${{ steps.cuda_deps.outputs.CUDA_VERSION_PYTORCH }}-torch${{ matrix.torch }}
+          path: dist/*.whl
+
+      - name: Upload wheel to GitHub release
+        if: steps.package_version.outputs.PACKAGE_VERSION != 'None' && inputs.release == '1'
+        uses: svenstaro/upload-release-action@2.6.1
+        with:
+          file: ./dist/*.whl
+          tag: ${{ format('v{0}', steps.package_version.outputs.PACKAGE_VERSION) }}
+          file_glob: true
+          overwrite: true
+          release_name: ${{ steps.package_version.outputs.PACKAGE_VERSION }}
+
+  build_sdist:
+    name: sdist
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+
+      - name: Get version string
+        id: package_version
+        run: |
+          VERSION=$(python3 -c "
+          import re, sys
+          text = open('exllamav3/version.py').read()
+          m = re.search(r'__version__ = \"([\d.]+(?:dev\d+)?)\"', text)
+          if m: print(m.group(1))
+          else: sys.exit(1)
+          " 2>/dev/null) || { echo "PACKAGE_VERSION=None" >> "$GITHUB_OUTPUT"; exit 0; }
+          echo "PACKAGE_VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install the latest version of uv and set the python version
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build sdist and py3-none-any JIT wheel
+        run: |
+          uv pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --upgrade build setuptools==69.5.1 wheel packaging ninja safetensors tokenizers numpy
+          EXLLAMA_NOCOMPILE=1 python -m build -n
+
+      - name: Upload sdist and JIT wheel as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*
+
+      - name: Upload sdist and py3-none-any JIT wheel to GitHub release
+        if: steps.package_version.outputs.PACKAGE_VERSION != 'None' && inputs.release == '1'
+        uses: svenstaro/upload-release-action@2.6.1
+        with:
+          file: ./dist/*
+          tag: ${{ format('v{0}', steps.package_version.outputs.PACKAGE_VERSION) }}
+          file_glob: true
+          overwrite: true
+          release_name: ${{ steps.package_version.outputs.PACKAGE_VERSION }}
